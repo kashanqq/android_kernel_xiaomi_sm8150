@@ -1,0 +1,110 @@
+name: Build vayu Kernel (Docker + KernelSU)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm python3 wget zip unzip
+
+      - name: Detect actual defconfig path
+        id: find_cfg
+        run: |
+          echo "=== Found vayu/sm8150 configs ==="
+          find arch/arm64/configs -type f \( -name "*vayu*" -o -name "*sm8150*" \) | sort
+
+          # Ищем точный defconfig или связку base + fragment
+          VAYU_DEF=$(find arch/arm64/configs -type f -name "*vayu*defconfig" | head -n 1 | sed 's|^arch/arm64/configs/||')
+          VAYU_FRAG=$(find arch/arm64/configs -type f -name "*vayu*.config" | head -n 1 | sed 's|^arch/arm64/configs/||')
+          BASE_DEF=$(find arch/arm64/configs -type f \( -name "*sm8150*perf*defconfig" -o -name "*sm8150*defconfig" \) | head -n 1 | sed 's|^arch/arm64/configs/||')
+
+          if [ -n "$VAYU_DEF" ]; then
+            TARGET="$VAYU_DEF"
+          elif [ -n "$BASE_DEF" ] && [ -n "$VAYU_FRAG" ]; then
+            TARGET="$BASE_DEF $VAYU_FRAG"
+          elif [ -n "$BASE_DEF" ]; then
+            TARGET="$BASE_DEF"
+          else
+            echo "ERROR: Could not auto-detect defconfig!"
+            exit 1
+          fi
+
+          echo "Selected make target: $TARGET"
+          echo "target=$TARGET" >> $GITHUB_OUTPUT
+
+      - name: Download AOSP Clang
+        run: |
+          mkdir -p clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz -O clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          rm clang.tar.gz
+
+      - name: Integrate KernelSU
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
+
+      - name: Configure Kernel + Docker & KSU Flags
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make O=out ${{ steps.find_cfg.outputs.target }}
+
+          # Безопасное включение опций через scripts/config
+          ./scripts/config --file out/.config \
+            -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS \
+            -e NAMESPACES -e NET_NS -e PID_NS -e IPC_NS -e UTS_NS -e USER_NS \
+            -e CGROUPS -e CGROUP_CPUACCT -e CGROUP_DEVICE -e CGROUP_FREEZER -e CGROUP_SCHED -e CPUSETS \
+            -e MEMCG -e MEMCG_SWAP -e KEYS -e POSIX_MQUEUE \
+            -e VETH -e BRIDGE -e BRIDGE_NETFILTER \
+            -e IP_NF_FILTER -e IP_NF_TARGET_MASQUERADE \
+            -e NETFILTER_XT_MATCH_ADDRTYPE -e NETFILTER_XT_MATCH_CONNTRACK -e NETFILTER_XT_MATCH_IPVS -e NETFILTER_XT_MARK \
+            -e IP_NF_NAT -e NF_NAT -e NF_NAT_NEEDED \
+            -e OVERLAY_FS
+
+          make O=out olddefconfig
+
+          curl -sSL https://raw.githubusercontent.com/moby/moby/master/contrib/check-config.sh -o check-config.sh
+          chmod +x check-config.sh
+          ./check-config.sh out/.config || true
+
+      - name: Compile Kernel
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j$(nproc) O=out \
+            CC=clang \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb dtbo.img
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md
+          sed -i 's/device.name1=maguro/device.name1=vayu/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name2=toro/device.name2=bhima/g' AnyKernel3/anykernel.sh
+          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
+          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' AnyKernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          cp out/arch/arm64/boot/dtbo.img AnyKernel3/
+          cd AnyKernel3 && zip -r9 ../vayu-docker-ksu-kernel.zip *
+
+      - name: Upload Kernel Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: vayu-docker-ksu-kernel
+          path: vayu-docker-ksu-kernel.zip
