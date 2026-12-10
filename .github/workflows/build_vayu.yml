@@ -3,6 +3,19 @@ name: Build vayu Kernel (Docker + KernelSU)
 on:
   workflow_dispatch:
 
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  # Same fragment chain crDroid uses for vayu (device/xiaomi/sm8150-common + device/xiaomi/vayu),
+  # plus our Docker/KernelSU fragment on top.
+  DEFCONFIGS: >-
+    vendor/sm8150-perf_defconfig
+    vendor/debugfs.config
+    vendor/xiaomi/sm8150-common.config
+    vendor/xiaomi/vayu.config
+    vendor/xiaomi/vayu-docker-ksu.config
+  CLANG_VERSION: clang-r530567
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -10,103 +23,139 @@ jobs:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
-          depth: 1
+          fetch-depth: 1
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm python3 wget zip unzip
-
-      - name: Detect actual defconfig path
-        id: find_cfg
-        run: |
-          echo "=== Found vayu/sm8150 configs ==="
-          find arch/arm64/configs -type f \( -name "*vayu*" -o -name "*sm8150*" \) | sort
-
-          # Ищем точный defconfig или связку base + fragment
-          VAYU_DEF=$(find arch/arm64/configs -type f -name "*vayu*defconfig" | head -n 1 | sed 's|^arch/arm64/configs/||')
-          VAYU_FRAG=$(find arch/arm64/configs -type f -name "*vayu*.config" | head -n 1 | sed 's|^arch/arm64/configs/||')
-          BASE_DEF=$(find arch/arm64/configs -type f \( -name "*sm8150*perf*defconfig" -o -name "*sm8150*defconfig" \) | head -n 1 | sed 's|^arch/arm64/configs/||')
-
-          if [ -n "$VAYU_DEF" ]; then
-            TARGET="$VAYU_DEF"
-          elif [ -n "$BASE_DEF" ] && [ -n "$VAYU_FRAG" ]; then
-            TARGET="$BASE_DEF $VAYU_FRAG"
-          elif [ -n "$BASE_DEF" ]; then
-            TARGET="$BASE_DEF"
-          else
-            echo "ERROR: Could not auto-detect defconfig!"
-            exit 1
-          fi
-
-          echo "Selected make target: $TARGET"
-          echo "target=$TARGET" >> $GITHUB_OUTPUT
+          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev \
+            python3 python-is-python3 wget zip unzip cpio
 
       - name: Download AOSP Clang
         run: |
           mkdir -p clang
-          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz -O clang.tar.gz
+          wget -q "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_VERSION}.tar.gz" -O clang.tar.gz
           tar -xzf clang.tar.gz -C clang
           rm clang.tar.gz
+          ./clang/bin/clang --version
 
-      - name: Integrate KernelSU
+      # tiann/KernelSU dropped non-GKI kernels after v0.9.5 (and its sources no longer build on 4.14:
+      # "unknown type name 'syscall_fn_t'"). rsuntk/KernelSU keeps non-GKI 4.14 working via
+      # syscall-table hooks, no kprobes or manual source patches required.
+      - name: Integrate KernelSU (rsuntk, non-GKI)
         run: |
-          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
+          curl -LSs "https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh" | bash -s master
+          test -e drivers/kernelsu/Kconfig
 
-      - name: Configure Kernel + Docker & KSU Flags
+      - name: Configure kernel
         run: |
-          export ARCH=arm64
-          export SUBARCH=arm64
-          make O=out ${{ steps.find_cfg.outputs.target }}
-
-          ./scripts/config --file out/.config \
-            -d SECURITY_SMACK \
-            -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS \
-            -e NAMESPACES -e NET_NS -e PID_NS -e IPC_NS -e UTS_NS -e USER_NS \
-            -e CGROUPS -e CGROUP_CPUACCT -e CGROUP_DEVICE -e CGROUP_FREEZER -e CGROUP_SCHED -e CPUSETS \
-            -e MEMCG -e MEMCG_SWAP -e KEYS -e POSIX_MQUEUE \
-            -e VETH -e BRIDGE -e BRIDGE_NETFILTER \
-            -e IP_NF_FILTER -e IP_NF_TARGET_MASQUERADE \
-            -e NETFILTER_XT_MATCH_ADDRTYPE -e NETFILTER_XT_MATCH_CONNTRACK -e NETFILTER_XT_MATCH_IPVS -e NETFILTER_XT_MARK \
-            -e IP_NF_NAT -e NF_NAT -e NF_NAT_NEEDED \
-            -e OVERLAY_FS
-
+          make O=out $DEFCONFIGS
           make O=out olddefconfig
+
+          echo "=== Checking required options ==="
+          missing=0
+          for opt in $(grep -oE '^CONFIG_[A-Z0-9_]+=y' arch/arm64/configs/vendor/xiaomi/vayu-docker-ksu.config | cut -d= -f1); do
+            if ! grep -q "^${opt}=y" out/.config; then
+              echo "NOT SET: $opt"
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] && echo "All requested options are enabled."
 
           curl -sSL https://raw.githubusercontent.com/moby/moby/master/contrib/check-config.sh -o check-config.sh
           chmod +x check-config.sh
           ./check-config.sh out/.config || true
 
-      - name: Compile Kernel
+          echo "=== VPS-related options ==="
+          grep -E '^CONFIG_(WIREGUARD|TUN|IPV6|NETFILTER_XT_TARGET_TPROXY|SECURITY_SELINUX|LTO_CLANG)=' out/.config || true
+          echo "Modules (=m): $(grep -c '=m$' out/.config)"
+
+          # Any of these missing means the image won't boot / KSU won't work
+          grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_MACH_XIAOMI_VAYU=y' out/.config
+          grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y' out/.config
+
+      - name: Compile kernel
         run: |
           export PATH="$PWD/clang/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          make -j$(nproc) O=out \
-            CC=clang \
+          make -j$(nproc --all) O=out \
             LLVM=1 \
             LLVM_IAS=1 \
+            CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb
+            Image dtbs 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Show compile errors
+        if: failure()
+        run: |
+          grep -nE "error:|Error [0-9]" build.log | head -50 || true
+
+      - name: Make dtb and dtbo.img
+        run: |
+          DTS=out/arch/arm64/boot/dts/qcom
+          ls -la $DTS/*.dtb $DTS/*.dtbo
+          # crDroid boots with header v2 + dtb inside boot.img (BOARD_INCLUDE_DTB_IN_BOOTIMG)
+          cat $DTS/*.dtb > out/dtb
+          python3 scripts/dtc/libfdt/mkdtboimg.py create out/dtbo.img --page_size=4096 $DTS/vayu-sm8150-overlay.dtbo
+          python3 scripts/dtc/libfdt/mkdtboimg.py dump out/dtbo.img | head -20
 
       - name: Package with AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-          rm -rf AnyKernel3/.git AnyKernel3/README.md
-          sed -i 's/device.name1=maguro/device.name1=vayu/g' AnyKernel3/anykernel.sh
-          sed -i 's/device.name2=toro/device.name2=bhima/g' AnyKernel3/anykernel.sh
-          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
-          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' AnyKernel3/anykernel.sh
-          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-          if [ -f out/arch/arm64/boot/dtbo.img ]; then
-            cp out/arch/arm64/boot/dtbo.img AnyKernel3/
-          fi
-          cd AnyKernel3 && zip -r9 ../vayu-docker-ksu-kernel.zip *
-          
-      - name: Upload Kernel Zip
+          rm -rf AnyKernel3/.git AnyKernel3/.github AnyKernel3/README.md AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
+          cat > AnyKernel3/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=vayu Docker + KernelSU kernel (crDroid 17.0 base)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=vayu
+          device.name2=bhima
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          # Kernel + dtb are replaced, ramdisk is kept as-is (split_boot/flash_boot = no ramdisk repack).
+          # dtbo.img from the zip is flashed to the dtbo partition automatically.
+          split_boot;
+          flash_boot;
+          flash_generic dtbo;
+          EOF
+          sed -i 's/^          //' AnyKernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image AnyKernel3/
+          cp out/dtb AnyKernel3/
+          cp out/dtbo.img AnyKernel3/
+          ls -la AnyKernel3
+          KVER=$(cat out/include/config/kernel.release)
+          echo "KVER=$KVER" >> $GITHUB_ENV
+          cd AnyKernel3 && zip -r9 "../vayu-docker-ksu-${KVER}.zip" * -x .git
+
+      - name: Upload kernel zip
         uses: actions/upload-artifact@v4
         with:
-          name: vayu-docker-ksu-kernel
-          path: vayu-docker-ksu-kernel.zip
+          name: vayu-docker-ksu-${{ env.KVER }}
+          path: vayu-docker-ksu-*.zip
+
+      - name: Upload config and build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-info
+          path: |
+            out/.config
+            build.log
+          if-no-files-found: ignore
