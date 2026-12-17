@@ -60,6 +60,10 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh" | bash -s master
           test -e drivers/kernelsu/Kconfig
+          # Without the syscall-table hook option this fork has no way to hook sys_reboot/execve on a
+          # kprobes-less 4.14 build, and the manager reports the kernel as "Unsupported".
+          grep -q 'config KSU_TAMPER_SYSCALL_TABLE' drivers/kernelsu/Kconfig
+          echo "KernelSU commit: $(git -C KernelSU log -1 --format='%h %s')"
 
       - name: Configure kernel
         run: |
@@ -74,7 +78,12 @@ jobs:
               missing=1
             fi
           done
-          [ "$missing" = 0 ] && echo "All requested options are enabled."
+          if [ "$missing" = 0 ]; then
+            echo "All requested options are enabled."
+          else
+            echo "::error::Some options from vayu-docker-ksu.config were dropped by Kconfig"
+            exit 1
+          fi
 
           curl -sSL https://raw.githubusercontent.com/moby/moby/master/contrib/check-config.sh -o check-config.sh
           chmod +x check-config.sh
@@ -86,6 +95,8 @@ jobs:
 
           # Any of these missing means the image won't boot / KSU won't work
           grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' out/.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y' out/.config
           grep -q '^CONFIG_MACH_XIAOMI_VAYU=y' out/.config
           grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y' out/.config
 
