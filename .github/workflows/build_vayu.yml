@@ -58,7 +58,7 @@ jobs:
       # syscall-table hooks, no kprobes or manual source patches required.
       - name: Integrate KernelSU (rsuntk, non-GKI)
         run: |
-          curl -LSs "https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh" | bash -s master
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/v0.9.5/kernel/setup.sh" | bash -s v0.9.5
           test -e drivers/kernelsu/Kconfig
 
       - name: Configure kernel
